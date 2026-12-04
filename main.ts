@@ -11,6 +11,24 @@ type Clues = number[][];
 let STEPS = 0;
 let MAX_STEPS = 60000;
 
+// Reused DP scratch buffers (single-threaded): lineSolve is called tens of
+// thousands of times, so allocating its tables per call dominates runtime.
+let SCR_FIT = new Uint8Array(4096);
+let SCR_FEAS = new Uint8Array(4096);
+let SCR_REACH = new Uint8Array(4096);
+function scratchFit(size: number): Uint8Array {
+  if (size > SCR_FIT.length) SCR_FIT = new Uint8Array(size);
+  return SCR_FIT;
+}
+function scratchFeas(size: number): Uint8Array {
+  if (size > SCR_FEAS.length) SCR_FEAS = new Uint8Array(size);
+  return SCR_FEAS;
+}
+function scratchReach(size: number): Uint8Array {
+  if (size > SCR_REACH.length) SCR_REACH = new Uint8Array(size);
+  return SCR_REACH;
+}
+
 function parsePuzzle(text: string): { W: number; H: number; rows: Clues; cols: Clues } {
   const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
   const wh = lines[0].trim().split(/\s+/).map(Number);
@@ -36,8 +54,25 @@ function lineSolve(clues: number[], a: Int8Array, n: number): number {
   STEPS++;
   const m = clues.length;
   const W1 = m + 1;
+  // Fast path: a fully known line needs no DP, just a cheap clue check.
+  // (A line only becomes fully known through a lineSolve that already
+  // validated it, but trial grids set cells directly, so re-check here.)
+  let anyUnknown = false;
+  for (let i = 0; i < n; i++) if (a[i] === -1) { anyUnknown = true; break; }
+  if (!anyUnknown) {
+    let b = 0; let run = 0;
+    for (let i = 0; i <= n; i++) {
+      if (i < n && a[i] === 1) { run++; continue; }
+      if (run > 0) {
+        if (b >= m || clues[b] !== run) return -1;
+        b++; run = 0;
+      }
+    }
+    return b === m ? 0 : -1;
+  }
   // fit[s * m + b]: block b can start at s (cells not empty, next cell not filled)
-  const fit = new Uint8Array(n * Math.max(m, 1));
+  const fit = scratchFit(n * Math.max(m, 1));
+  fit.fill(0, 0, n * Math.max(m, 1));
   for (let b = 0; b < m; b++) {
     const L = clues[b];
     for (let s = 0; s + L <= n; s++) {
@@ -48,7 +83,8 @@ function lineSolve(clues: number[], a: Int8Array, n: number): number {
     }
   }
   // feas[pos * W1 + b]: suffix from pos with blocks b..m-1 placeable.
-  const feas = new Uint8Array((n + 1) * W1);
+  const feas = scratchFeas((n + 1) * W1);
+  feas.fill(0, 0, (n + 1) * W1);
   feas[n * W1 + m] = 1;
   for (let pos = n - 1; pos >= 0; pos--) {
     for (let b = m; b >= 0; b--) {
@@ -78,7 +114,8 @@ function lineSolve(clues: number[], a: Int8Array, n: number): number {
   }
   if (feas[0] !== 1) return -1; // feas[0][0]: no valid completion at all
   // reach[pos * W1 + b]: state (pos, b) reachable from the start.
-  const reach = new Uint8Array((n + 1) * W1);
+  const reach = scratchReach((n + 1) * W1);
+  reach.fill(0, 0, (n + 1) * W1);
   reach[0] = 1;
   for (let pos = 0; pos < n; pos++) {
     for (let b = 0; b <= m; b++) {
@@ -189,7 +226,7 @@ class Solver {
   }
   // One probing round: try a bounded set of the most-constrained unknown
   // cells. Returns "forced" | "consensus" | "none" | "dead" | "budget".
-  probeRound(g: Int8Array, maxCand: number): string {
+  probeRound(g: Int8Array, maxCand: number, probed?: Set<number>): string {
     const { W, H } = this;
     const rowUnk = new Int16Array(H);
     const colUnk = new Int16Array(W);
@@ -203,9 +240,12 @@ class Solver {
       return sa !== sb ? sa - sb : a - b;
     });
     const trials: Int8Array[] = [];
-    for (let k = 0; k < cand.length && k < maxCand; k++) {
+    let tried = 0;
+    for (let k = 0; k < cand.length && tried < maxCand; k++) {
       if (this.exhausted) return "budget";
       const idx = cand[k];
+      if (probed && probed.has(idx)) continue;
+      tried++;
       trials.length = 0;
       let deadSide = -1;
       for (let v = 0; v < 2; v++) {
@@ -235,6 +275,7 @@ class Solver {
           if (!this.propagate(g)) return this.exhausted ? "budget" : "dead";
           return "consensus";
         }
+        if (probed) probed.add(idx);
       }
     }
     return "none";
@@ -258,15 +299,16 @@ class Solver {
     if (!this.propagate(g)) return this.exhausted ? null : false;
     if (this.isSolved(g)) return g;
     if (depth === 0) {
-      for (let round = 0; round < 4; round++) {
-        const r = this.probeRound(g, 60);
+      const probed = new Set<number>();
+      for (let round = 0; round < 6; round++) {
+        const r = this.probeRound(g, 16, probed);
         if (r === "budget") return null;
         if (r === "dead") return false;
         if (r === "none") break;
         if (this.isSolved(g)) return g;
       }
-    } else if (depth <= 2) {
-      const r = this.probeRound(g, 24);
+    } else if (depth === 1) {
+      const r = this.probeRound(g, 12);
       if (r === "budget") return null;
       if (r === "dead") return false;
       if (this.isSolved(g)) return g;
