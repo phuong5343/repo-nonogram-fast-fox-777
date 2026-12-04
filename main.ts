@@ -328,7 +328,7 @@ class Solver {
   }
   solve(): Int8Array {
     const g = new Int8Array(this.W * this.H).fill(-1);
-    MAX_STEPS = 25000 + (this.W * this.H) * 12;
+    MAX_STEPS = 12000 + (this.W * this.H) * 6;
     STEPS = 0;
     this.exhausted = false;
     const res = this.search(g, 0);
